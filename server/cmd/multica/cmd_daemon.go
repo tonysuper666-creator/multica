@@ -1155,20 +1155,22 @@ func runDaemonForeground(cmd *cobra.Command) error {
 	// Set by the Electron Desktop app when it spawns the CLI so the server
 	// can mark those runtimes as "managed" and hide CLI self-update UI.
 	cfg.LaunchedBy = os.Getenv("MULTICA_LAUNCHED_BY")
-	lock, err := acquireDaemonProfileLock(profile, os.Getenv("MULTICA_DAEMON_HANDOFF") == "1")
+	lock, err := startDaemonUnderLock(profile, os.Getenv("MULTICA_DAEMON_HANDOFF") == "1")
 	if err != nil {
 		return err
+	}
+	if lock == nil {
+		// A supervised start found this profile's daemon already up: the
+		// job's outcome already holds, so it exits 0 instead of reporting a
+		// failure launchd would record as a broken job.
+		return nil
 	}
 	defer lock.Close()
 	_ = os.Unsetenv("MULTICA_DAEMON_HANDOFF")
 	// An older daemon has no profile lock. A direct --foreground start must
 	// still refuse to launch a second daemon for that same profile.
-	port := resolveHealthPort(profile)
-	probeCtx, probeCancel := context.WithTimeout(context.Background(), 2*time.Second)
-	existing := checkDaemonHealthOnPort(probeCtx, port)
-	probeCancel()
-	if daemonAlive(existing) && daemonIdentityMismatch(existing, profile, port) == nil {
-		return fmt.Errorf("daemon %s is already running or starting", describeProfile(profile))
+	if err := daemonAlreadyRunningConflict(profile); err != nil {
+		return err
 	}
 	if err := writeDaemonShutdownResult(profile, daemonShutdownResult{PID: os.Getpid()}); err != nil {
 		return fmt.Errorf("initialize daemon shutdown result: %w", err)
