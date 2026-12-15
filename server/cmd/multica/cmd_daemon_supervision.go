@@ -21,16 +21,43 @@ import (
 // permanently broken, and its error log grows without bound.
 //
 // launchd exports XPC_SERVICE_NAME — the job's label — into the environment
-// of every process it starts, which is how a supervised invocation is told
-// apart from a person running the CLI. The Desktop app spawns the CLI as a
-// child of its own process and marks it with MULTICA_LAUNCHED_BY; an
-// app-driven start keeps the error semantics even when the app itself
-// inherited XPC_SERVICE_NAME from an ancestor.
-func supervisedDaemonStart() bool {
+// of every process it starts. Only the Multica LaunchAgent labels for this
+// exact profile identify a supervised invocation: macOS graphical terminals
+// can export XPC_SERVICE_NAME=0, and unrelated application services have
+// their own labels.
+//
+// Every exclusion below is a process that merely inherits the label from a
+// parent that happens to be a launchd job:
+//
+//   - The Desktop app spawns the CLI as a child of its own process and
+//     marks it with MULTICA_LAUNCHED_BY.
+//   - The daemon's own update handoff re-runs this command as a successor
+//     while its predecessor still holds the profile lock. The successor has
+//     to wait for that lock and take over, so it must keep the old
+//     behaviour; it announces itself with MULTICA_DAEMON_HANDOFF.
+//   - A daemon-injected task environment (MULTICA_DAEMON_PORT) belongs to a
+//     process the daemon started, not to a supervisor.
+func supervisedDaemonStart(profile string) bool {
 	if os.Getenv("MULTICA_LAUNCHED_BY") != "" {
 		return false
 	}
-	return os.Getenv("XPC_SERVICE_NAME") != ""
+	if os.Getenv("MULTICA_DAEMON_HANDOFF") == "1" {
+		return false
+	}
+	if os.Getenv("MULTICA_DAEMON_PORT") != "" || inAgentExecutionContext() {
+		return false
+	}
+	label := os.Getenv("XPC_SERVICE_NAME")
+	if label == launchAgentLabel(profile) {
+		return true
+	}
+	// Older installations used com.multica.<profile> rather than the
+	// current ai.multica.daemon.<profile> label.
+	legacyLabel := "com.multica.daemon"
+	if profile != "" {
+		legacyLabel = "com.multica." + profile
+	}
+	return label == legacyLabel
 }
 
 // daemonAlreadyRunningForProfile reports whether a live daemon for this
@@ -98,7 +125,7 @@ func daemonAlreadyRunningMessage(profile string) string {
 // interactive start, where "the daemon is already running" is genuinely
 // something the caller has to hear about.
 func startDaemonUnderLock(profile string, handoff bool) (*os.File, error) {
-	if supervisedDaemonStart() && daemonAlreadyRunningForProfile(profile) {
+	if supervisedDaemonStart(profile) && daemonAlreadyRunningForProfile(profile) {
 		fmt.Fprintln(os.Stdout, daemonAlreadyRunningMessage(profile))
 		return nil, nil
 	}
@@ -106,7 +133,7 @@ func startDaemonUnderLock(profile string, handoff bool) (*os.File, error) {
 	if err != nil {
 		// The profile's daemon can come up between the check above and the
 		// lock wait, which is when the lock reports the conflict.
-		if supervisedDaemonStart() && daemonProfileOccupied(profile) {
+		if supervisedDaemonStart(profile) && daemonProfileOccupied(profile) {
 			fmt.Fprintln(os.Stdout, daemonAlreadyRunningMessage(profile))
 			return nil, nil
 		}
